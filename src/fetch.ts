@@ -3,6 +3,7 @@ import {
   RateLimitError,
   QuotaExceededError,
   DailyLimitError,
+  LiveKeyRequiredError,
   AuthenticationError,
   NotFoundError,
 } from './errors';
@@ -45,10 +46,11 @@ function isRetryable(status: number): boolean {
 }
 
 /**
- * 429 codes no retry can fix: the day's or the month's allowance is used up,
- * and Retry-After can be most of a day away.
+ * 429 codes no quick retry can fix: the day's or the month's allowance is
+ * used up, or a job's re-run opens up to 30 minutes later. Retry-After can be
+ * that far away.
  */
-const NON_RETRYABLE_429_CODES = new Set(['DAILY_LIMIT', 'QUOTA_EXCEEDED']);
+const NON_RETRYABLE_429_CODES = new Set(['DAILY_LIMIT', 'QUOTA_EXCEEDED', 'RERUN_COOLDOWN']);
 
 /** @internal Longest single wait between retries, whatever Retry-After says. */
 export const MAX_RETRY_SLEEP_MS = 60_000;
@@ -192,6 +194,8 @@ function toTypedError(
         intOrNull(headers.get('X-Daily-Limit')),
         intOrNull(headers.get('X-Daily-Remaining')),
       );
+    case 'LIVE_KEY_REQUIRED':
+      return new LiveKeyRequiredError(message, rateLimit);
     case 'UNAUTHORIZED':
       return new AuthenticationError(message);
     case 'NOT_FOUND':

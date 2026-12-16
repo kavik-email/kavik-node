@@ -31,9 +31,12 @@ console.log(rateLimit.remaining); // 199
 - Single email verification
 - Batch verification (up to 100 emails)
 - Async bulk file upload (CSV/XLSX) with polling
+- Bulk job controls: summary, pause, resume, cancel, and re-run unknowns
+- Test keys and `account()` for the sandbox
 - Domain deliverability reports (SPF/DKIM/DMARC/blacklists)
+- Domain authentication audit: SPF, DMARC, and DKIM records with findings and fixes
 - Webhook signature verification (HMAC-SHA256)
-- Auto-retry with exponential backoff on 429/5xx (a used-up daily or monthly allowance is not retried)
+- Auto-retry with exponential backoff on 429/5xx (a used-up daily or monthly allowance, or a re-run asked for too early, is not retried)
 - Rate limit info on every response
 - Full TypeScript types
 
@@ -136,6 +139,27 @@ console.log(data.authentication?.dmarc.policy); // "reject"
 console.log(data.blacklist?.listed);          // false
 ```
 
+### Domain Authentication Audit
+
+Reads a domain's SPF, DMARC, and DKIM records the way receiving mail servers do and lists what is wrong with each, with a fix for every finding. DNS cannot list a domain's DKIM selectors, so the common ones are checked and you can name up to 5 more.
+
+```typescript
+const { data } = await kavik.getDomainAudit('example.com', {
+  dkimSelectors: ['selector1'], // optional
+  checks: ['spf', 'dmarc', 'dkim'], // optional; all three by default
+});
+
+console.log(data.status);              // "warn" ("pass", "warn", "fail", or "incomplete")
+console.log(data.spf.lookups?.count);  // 7 (of the 10 DNS lookups SPF allows)
+console.log(data.dmarc.effective?.applied); // "quarantine"
+console.log(data.dkim.keys?.[0]?.bits);     // 2048
+for (const f of data.findings) {
+  console.log(f.severity, f.title, f.fix);
+}
+```
+
+It counts as one verification, and it is free when every requested check could not finish. With a test key, `example.com` returns a fixed sample report.
+
 ### Bulk Job Management
 
 ```typescript
@@ -144,7 +168,23 @@ const { data: jobs } = await kavik.listBulkJobs();
 
 // Get specific job status
 const { data: job } = await kavik.getBulkJob('job-id-123');
+
+// Verdict counts (on the Free plan without credits, also up to 10 sample rows)
+const { data: summary } = await kavik.getBulkJobSummary('job-id-123');
+console.log(summary.safe, summary.invalid, summary.unknown);
+
+// Pause, resume, or cancel a job
+await kavik.pauseBulkJob('job-id-123');
+await kavik.resumeBulkJob('job-id-123');
+await kavik.cancelBulkJob('job-id-123');
+
+// Check the unknowns of a finished job again, as a new job
+// (30 minutes after it finishes; see job.rerun_available_at)
+const { data: rerun } = await kavik.rerunBulkJobUnknowns('job-id-123');
+await kavik.waitForBulkJob(rerun.id);
 ```
+
+`waitForBulkJob` returns when the job completes, fails, or is cancelled, and keeps waiting while a job is paused. A re-run asked for too early throws a `KavikError` with code `RERUN_COOLDOWN`; `err.rateLimit.retryAfter` gives the seconds to wait.
 
 ## Webhook Verification
 
@@ -198,6 +238,30 @@ app.post('/webhook/kavik', express.text({ type: '*/*' }), async (req, res) => {
 });
 ```
 
+## Testing
+
+Build against the API with a test key. Create one on the **API keys** page of the dashboard: it starts with `eva_test_`. On the Free plan, a test key checks real addresses from your 300 free checks, up to 50 a day, and the test addresses at `example.com` answer with simulated results for free. Nothing is charged for a simulated answer. With a plan or a credit pack you use live keys, and test keys work too and spend the same checks. A list that mixes test addresses with real ones is refused with `INVALID_INPUT`, so use separate requests for each.
+
+```typescript
+import { Kavik } from 'kavikemail';
+
+const kavik = new Kavik(process.env.KAVIK_TEST_KEY);
+
+const { data } = await kavik.verify('safe@example.com');
+console.log(data.risk);     // "safe"
+console.log(data.livemode); // false
+
+// Plan, usage and, for a test key, the sandbox limits
+const { data: account } = await kavik.account();
+console.log(account.livemode, account.sandbox?.max_bulk_rows); // false 1000
+
+// A real address is checked for real, from your account's checks
+const { data: real } = await kavik.verify('jane@acmecorp.com');
+console.log(real.livemode); // true
+```
+
+Every verification result, batch, bulk job, bulk result row, domain deliverability report and webhook payload carries `livemode`: `false` for a simulated test-address answer, `true` for a real check. An older server leaves it out, and then it is undefined. The full list of test addresses (`safe@example.com`, `catch_all@example.com`, `mailbox_not_found@example.com` and more) is at https://kavik.email/docs/sandbox/.
+
 ## Error Handling
 
 All API errors are thrown as typed error classes:
@@ -210,6 +274,7 @@ import {
   QuotaExceededError,
   AuthenticationError,
   NotFoundError,
+  LiveKeyRequiredError,
 } from 'kavikemail';
 
 const kavik = new Kavik('eva_...');
@@ -224,10 +289,13 @@ try {
   } else if (err instanceof QuotaExceededError) {
     // Monthly quota exhausted, no PAYG credits left
     console.log('Quota exceeded. Purchase credit packs to continue.');
-  } else if (err instanceof KavikError && err.code === 'PAID_PLAN_REQUIRED') {
-    // Free account without credits: API access needs a plan or a credit
-    // pack. Its 300 free checks run in the dashboard.
-    console.log('Pick a plan or a credit pack to use the API.');
+  } else if (err instanceof KavikError && err.code === 'DAILY_LIMIT') {
+    // Free account without credits: today's 50 free checks are used.
+    // They come back at 00:00 UTC; a plan or a credit pack removes the cap.
+    console.log('Daily limit reached. Try again after 00:00 UTC.');
+  } else if (err instanceof LiveKeyRequiredError) {
+    // No longer sent; older servers refuse real addresses on a test key
+    console.log('This server needs a live key for real addresses.');
   } else if (err instanceof AuthenticationError) {
     // Invalid or missing API key
     console.log('Check your API key');

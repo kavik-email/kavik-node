@@ -104,3 +104,16 @@ export class WebhookSignatureError extends Error {
     this.name = 'WebhookSignatureError';
   }
 }
+
+/**
+ * Thrown when a test key (`eva_test_...`) is used on a real address or a real
+ * domain (403 LIVE_KEY_REQUIRED). It is never retried: a test key only answers
+ * the sandbox test addresses at example.com, such as `safe@example.com`. Use a
+ * live key for real addresses. See https://kavik.email/docs/sandbox/.
+ */
+export class LiveKeyRequiredError extends KavikError {
+  constructor(message: string, rateLimit?: RateLimitInfo) {
+    super(message, 'LIVE_KEY_REQUIRED', 403, rateLimit);
+    this.name = 'LiveKeyRequiredError';
+  }
+}

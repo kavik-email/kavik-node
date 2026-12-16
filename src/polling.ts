@@ -1,8 +1,39 @@
 import { KavikError } from './errors';
 import type { BulkJob, KavikResponse, PollOptions } from './types';
 
+/** A job in one of these states never changes again. A paused job can resume. */
+const FINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+}
+
+/** Wait `ms`, or reject when `signal` aborts first. Leaves no listener behind. */
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (!signal) {
+      setTimeout(resolve, ms);
+      return;
+    }
+    if (signal.aborted) {
+      reject(abortReason(signal));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * Poll a bulk job until it reaches a terminal state (completed or failed).
+ * Poll a bulk job until it reaches a final state (completed, failed, or
+ * cancelled).
  * @internal Used by Kavik.waitForBulkJob
  */
 export async function pollBulkJob(
@@ -17,7 +48,7 @@ export async function pollBulkJob(
 
   while (Date.now() - start < timeout) {
     if (signal?.aborted) {
-      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      throw abortReason(signal);
     }
 
     const result = await getter(jobId);
@@ -26,31 +57,11 @@ export async function pollBulkJob(
       options.onProgress(result.data);
     }
 
-    if (result.data.status === 'completed' || result.data.status === 'failed') {
+    if (FINAL_STATUSES.has(result.data.status)) {
       return result;
     }
 
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, interval);
-      if (signal) {
-        const onAbort = () => {
-          clearTimeout(timer);
-          reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-        };
-        if (signal.aborted) {
-          clearTimeout(timer);
-          reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-        // Clean up listener if timer fires first
-        const origResolve = resolve;
-        resolve = () => {
-          signal.removeEventListener('abort', onAbort);
-          origResolve();
-        };
-      }
-    });
+    await wait(interval, signal);
   }
 
   throw new KavikError(

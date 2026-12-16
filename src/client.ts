@@ -2,10 +2,15 @@ import { KavikError } from './errors';
 import { request } from './fetch';
 import { pollBulkJob } from './polling';
 import type {
+  Account,
   BatchResult,
   BulkJob,
+  BulkJobControlResult,
   BulkJobResult,
+  BulkJobSummary,
   BulkUploadOptions,
+  DomainAuditOptions,
+  DomainAuditReport,
   DomainDeliverability,
   KavikOptions,
   KavikResponse,
@@ -204,11 +209,87 @@ export class Kavik {
   }
 
   /**
-   * Poll a bulk job until it completes or fails.
+   * Get a bulk job's verdict counts.
+   *
+   * While the account is on the Free plan without credits, `results_locked`
+   * is true and `sample` holds up to 10 result rows; any plan or credit pack
+   * unlocks the full results.
+   */
+  async getBulkJobSummary(
+    jobId: string,
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJobSummary>> {
+    return request<BulkJobSummary>(this.config, {
+      method: 'GET',
+      path: `/api/v1/verify/async/${encodeURIComponent(jobId)}/summary`,
+      signal: options?.signal,
+    });
+  }
+
+  /** Pause a bulk job. Continue it with `resumeBulkJob`. */
+  async pauseBulkJob(
+    jobId: string,
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJobControlResult>> {
+    return this.controlBulkJob(jobId, 'pause', options);
+  }
+
+  /** Resume a paused bulk job. */
+  async resumeBulkJob(
+    jobId: string,
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJobControlResult>> {
+    return this.controlBulkJob(jobId, 'resume', options);
+  }
+
+  /** Cancel a bulk job. */
+  async cancelBulkJob(
+    jobId: string,
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJobControlResult>> {
+    return this.controlBulkJob(jobId, 'cancel', options);
+  }
+
+  private async controlBulkJob(
+    jobId: string,
+    action: 'pause' | 'resume' | 'cancel',
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJobControlResult>> {
+    return request<BulkJobControlResult>(this.config, {
+      method: 'POST',
+      path: `/api/v1/verify/async/${encodeURIComponent(jobId)}/${action}`,
+      signal: options?.signal,
+    });
+  }
+
+  /**
+   * Check again the addresses of a finished job that came back unknown, as a
+   * new job.
+   *
+   * Returns the new job: poll it with `waitForBulkJob`. The original job's
+   * results do not change. Available 30 minutes after the job finishes and
+   * after each re-run of it (`rerun_available_at` on the job); an earlier call
+   * throws a `KavikError` with code `RERUN_COOLDOWN`, and `rateLimit.retryAfter`
+   * gives the seconds to wait. Unknown and catch-all results are never billed.
+   */
+  async rerunBulkJobUnknowns(
+    jobId: string,
+    options?: RequestCallOptions,
+  ): Promise<KavikResponse<BulkJob>> {
+    return request<BulkJob>(this.config, {
+      method: 'POST',
+      path: `/api/v1/verify/async/${encodeURIComponent(jobId)}/rerun-unknowns`,
+      signal: options?.signal,
+    });
+  }
+
+  /**
+   * Poll a bulk job until it completes, fails, or is cancelled. A paused job
+   * is waited on until it resumes.
    *
    * @param jobId - The bulk job ID to poll.
    * @param options - Polling interval, timeout, progress callback, and abort signal.
-   * @returns The final job state (completed or failed).
+   * @returns The final job state (completed, failed, or cancelled).
    *
    * @example
    * ```ts
@@ -243,6 +324,57 @@ export class Kavik {
     return request<DomainDeliverability>(this.config, {
       method: 'GET',
       path: `/api/v1/domain/${encodeURIComponent(domain)}/deliverability`,
+      signal: options?.signal,
+    });
+  }
+
+  /**
+   * Check a domain's SPF, DMARC, and DKIM records the way receiving mail
+   * servers read them, and list what is wrong with each.
+   *
+   * Counts as one verification; free when every requested check could not
+   * finish. With a test key, example.com returns a fixed sample report and
+   * any other domain is checked for real.
+   *
+   * @param domain - A bare domain, such as `example.com`.
+   * @param options - The records to check (all three by default), up to 5
+   *                  DKIM selectors besides the common ones, and an abort signal.
+   *
+   * @example
+   * ```ts
+   * const { data } = await kavik.getDomainAudit('example.com', {
+   *   dkimSelectors: ['selector1'],
+   * });
+   * for (const f of data.findings) console.log(f.severity, f.title);
+   * ```
+   */
+  async getDomainAudit(
+    domain: string,
+    options?: DomainAuditOptions,
+  ): Promise<KavikResponse<DomainAuditReport>> {
+    const query: Record<string, string> = {};
+    if (options?.checks?.length) query.checks = options.checks.join(',');
+    if (options?.dkimSelectors?.length) {
+      query.dkim_selectors = options.dkimSelectors.join(',');
+    }
+    return request<DomainAuditReport>(this.config, {
+      method: 'GET',
+      path: `/api/v1/domain/${encodeURIComponent(domain)}/audit`,
+      query,
+      signal: options?.signal,
+    });
+  }
+
+  /**
+   * Get the plan, period, usage and checks left for the calling key.
+   *
+   * Works with a live key and a test key (`data.livemode` tells which). The call
+   * is never charged. A test key also gets `data.sandbox` with its limits.
+   */
+  async account(options?: RequestCallOptions): Promise<KavikResponse<Account>> {
+    return request<Account>(this.config, {
+      method: 'GET',
+      path: '/api/v1/account',
       signal: options?.signal,
     });
   }
